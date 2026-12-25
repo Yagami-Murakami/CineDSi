@@ -1,0 +1,13 @@
+# dados pessoais: nunca enviar
+*.ses
+*.tmp
+*.log
+*.pos
+*.trk
+*.cdv
+wifi*.bin*
+wifi*.old
+prefs*.bin
+servidor.txt
+covers/
+video/
