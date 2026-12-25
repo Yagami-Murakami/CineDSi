@@ -8,7 +8,7 @@
 <a href="../../releases/latest"><img src="https://img.shields.io/badge/Baixar-0.28.8-f88810?style=for-the-badge" alt="Baixar 0.28.8"></a>
 </p>
 
-<p align="center"><img src="assets/cinedsi.gif" alt="CineDSi tocando um trecho de Resident Evil 5: Retribuição" width="560"></p>
+<p align="center"><img src="assets/cinedsi-dsixl.gif" alt="CineDSi tocando um trecho de Resident Evil 5: Retribuição" width="560"></p>
 <p align="center"><em>🧟 Um trecho de Resident Evil 5: Retribuição no CineDSi, gravado no emulador melonDS.</em></p>
 
 > 🇺🇸 **English:** CineDSi is an unofficial Jellyfin client for the Nintendo DSi / DSi XL. Type your own server address on the console, then sign in with Quick Connect or username and password. The interface is in Portuguese.
