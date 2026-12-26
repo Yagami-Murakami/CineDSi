@@ -1,4 +1,4 @@
-// CineDSi 0.28.8: nucleo em ITCM (JPEG -> tela, nivelador de som, zoom e escolha do servidor)
+// CineDSi 0.28.9: nucleo em ITCM (JPEG -> tela, nivelador de som, zoom, escolha do servidor e RAM sempre cheia)
 typedef unsigned char u8; typedef unsigned short u16; typedef short s16; typedef unsigned int u32; typedef int s32;
 #define J   0x2137e6c
 #define I(o) (*(volatile s32*)(J+(o)))
@@ -336,4 +336,129 @@ u32 logkeys(void){                                 // teclas da tela de entrada
         return 0x2000;                             // so redesenha a tela
     }
     return k;
+}
+// ---- rede: ChaCha20-Poly1305 e copia desalinhada em ITCM (mesmo resultado do mbedTLS, em menos tempo)
+typedef unsigned long long u64;
+#define AL32 __attribute__((aligned(4)))
+#define QA(a,b,c,d,ra,rd) "add " a "," a "," b ",ror #" ra "\n eor " d "," a "," d ",ror #" rd "\n add " c "," c "," d ",ror #16\n eor " b "," c "," b ",ror #" ra "\n"
+#define QB(a,b,c,d) "add " a "," a "," b ",ror #20\n eor " d "," a "," d ",ror #16\n add " c "," c "," d ",ror #24\n eor " b "," c "," b ",ror #20\n"
+#define QR(a,b,c,d) QA(a,b,c,d,"25","24") QB(a,b,c,d)
+// x0-x7=r0-r7, x8/x10=r8, x9/x11=r9, x12-x15=r10,r11,r12,lr; b guardado girado 7, d girado 8 (somem as rotacoes soltas)
+#define DR QR("r0","r4","r8","r10") QR("r1","r5","r9","r11") "strd r8,[sp,#0]\n ldrd r8,[sp,#8]\n" QR("r2","r6","r8","r12") QR("r3","r7","r9","lr") \
+ QR("r0","r5","r8","lr") QR("r1","r6","r9","r10") "strd r8,[sp,#8]\n ldrd r8,[sp,#0]\n" QR("r2","r7","r8","r11") QR("r3","r4","r9","r12")
+__attribute__((naked,noinline)) static void ccblk(const u32*st,u32*ks){ asm volatile(
+ "push {r0,r1,r4-r11,lr}\n sub sp,sp,#20\n"
+ "ldr r8,[r0,#40]\n ldr r9,[r0,#44]\n str r8,[sp,#8]\n str r9,[sp,#12]\n mov r1,#5\n str r1,[sp,#16]\n"
+ "ldr r10,[r0,#48]\n ldr r11,[r0,#52]\n ldr r12,[r0,#56]\n ldr lr,[r0,#60]\n ldr r8,[r0,#32]\n ldr r9,[r0,#36]\n ldmia r0,{r0-r7}\n"
+ "mov r4,r4,ror #7\n mov r5,r5,ror #7\n mov r6,r6,ror #7\n mov r7,r7,ror #7\n mov r10,r10,ror #8\n mov r11,r11,ror #8\n mov r12,r12,ror #8\n mov lr,lr,ror #8\n"
+ "1:\n" DR DR
+ "str r9,[sp,#4]\n ldr r9,[sp,#16]\n subs r9,r9,#1\n str r9,[sp,#16]\n ldr r9,[sp,#4]\n bne 1b\n"
+ "strd r8,[sp,#0]\n ldr r8,[sp,#24]\n stmia r8!,{r0-r3}\n ldr r9,[sp,#20]\n"                       // r8=ks r9=st
+ "ldmia r9!,{r0-r3}\n str r9,[sp,#20]\n ldr r9,[r8,#-16]\n add r0,r0,r9\n ldr r9,[r8,#-12]\n add r1,r1,r9\n ldr r9,[r8,#-8]\n add r2,r2,r9\n ldr r9,[r8,#-4]\n add r3,r3,r9\n stmdb r8,{r0-r3}\n"
+ "ldr r9,[sp,#20]\n ldmia r9!,{r0-r3}\n add r4,r0,r4,ror #25\n add r5,r1,r5,ror #25\n add r6,r2,r6,ror #25\n add r7,r3,r7,ror #25\n stmia r8!,{r4-r7}\n"
+ "ldmia r9!,{r0-r3}\n ldmia sp,{r4-r7}\n add r0,r0,r4\n add r1,r1,r5\n add r2,r2,r6\n add r3,r3,r7\n stmia r8!,{r0-r3}\n"
+ "ldmia r9,{r0-r3}\n add r0,r0,r10,ror #24\n add r1,r1,r11,ror #24\n add r2,r2,r12,ror #24\n add r3,r3,lr,ror #24\n stmia r8!,{r0-r3}\n"
+ "add sp,sp,#28\n pop {r4-r11,pc}\n"); }
+// xor de 64 bytes no proprio lugar; d alinhado para baixo, desvio k: gira a chave em vez dos dados
+#define X4(l,r) "ldmia r1!,{r4-r7}\n ldmia r0,{r8-r11}\n eor r8,r8,r3,lsr #" r "\n eor r8,r8,r4,lsl #" l "\n eor r9,r9,r4,lsr #" r "\n eor r9,r9,r5,lsl #" l "\n eor r10,r10,r5,lsr #" r "\n eor r10,r10,r6,lsl #" l "\n eor r11,r11,r6,lsr #" r "\n eor r11,r11,r7,lsl #" l "\n stmia r0!,{r8-r11}\n mov r3,r7\n"
+#define XF(name,l,r) __attribute__((naked,noinline)) static u32 name(u32*d,const u32*ks,u32 z,u32 prev){ asm volatile("push {r4-r11,lr}\n" X4(l,r) X4(l,r) X4(l,r) X4(l,r) "mov r0,r3\n pop {r4-r11,pc}"); }
+XF(xor1,"8","24") XF(xor2,"16","16") XF(xor3,"24","8")
+__attribute__((naked,noinline)) static u32 xor0(u32*d,const u32*ks,u32 z,u32 prev){ asm volatile("push {r4-r11,lr}\n mov r2,#4\n"
+ "1: ldmia r1!,{r4-r7}\n ldmia r0,{r8-r11}\n subs r2,r2,#1\n eor r8,r8,r4\n eor r9,r9,r5\n eor r10,r10,r6\n eor r11,r11,r7\n stmia r0!,{r8-r11}\n bne 1b\n mov r0,#0\n pop {r4-r11,pc}"); }
+int ccupd(u32*c,u32 n,const u8*in,u8*out){           // = mbedtls_chacha20_update
+    u32 pos=c[32]; u8*kb=(u8*)(c+16);
+    while(n&&pos<64){ *out++=*in++^kb[pos++]; n--; }
+    if(n>=64&&in==out){
+        u32 K[16] __attribute__((aligned(8))); u32 k=(u32)out&3,prev=0; u32*d=(u32*)(out-k);
+        u32 (*const f)(u32*,const u32*,u32,u32)=k==0?xor0:k==1?xor1:k==2?xor2:xor3;
+        do{ ccblk(c,K); c[12]++; prev=f(d,K,0,prev); d+=16; n-=64; }while(n>=64);
+        out=(u8*)d; for(pos=0;pos<k;pos++) out[pos]^=((u8*)K)[64-k+pos];
+        out+=k; in=out; memset(K,0,64); pos=64;
+    }
+    while(n){ u32 m=n<64?n:64; ccblk(c,c+16); c[12]++; for(pos=0;pos<m;pos++) out[pos]=in[pos]^kb[pos]; in+=m; out+=m; n-=m; }
+    c[32]=pos; return 0;
+}
+void ppblk(u32*c,u32 nb,const u8*in,u32 pad){        // = poly1305_process
+    u32 h0=c[8],h1=c[9],h2=c[10],h3=c[11],h4=c[12];
+    const u32 r0=c[0],r1=c[1],r2=c[2],r3=c[3],s1=r1+(r1>>2),s2=r2+(r2>>2),s3=r3+(r3>>2);
+    const u32 k=(u32)in&3,sr=k*8,sl=32-sr; const u32*p=(const u32*)(in-k); u32 w=k?*p++:0;
+    while(nb--){
+        u32 a0,a1,a2,a3; u64 d0,d1,d2,d3;
+        if(k==1){ u32 x0=p[0],x1=p[1],x2=p[2],x3=p[3]; a0=w>>8|x0<<24; a1=x0>>8|x1<<24; a2=x1>>8|x2<<24; a3=x2>>8|x3<<24; w=x3; }
+        else if(k){ u32 x0=p[0],x1=p[1],x2=p[2],x3=p[3]; a0=w>>sr|x0<<sl; a1=x0>>sr|x1<<sl; a2=x1>>sr|x2<<sl; a3=x2>>sr|x3<<sl; w=x3; }
+        else { a0=p[0]; a1=p[1]; a2=p[2]; a3=p[3]; }
+        p+=4;
+        asm("adds %0,%0,%5\n adcs %1,%1,%6\n adcs %2,%2,%7\n adcs %3,%3,%8\n adc %4,%4,%9":"+r"(h0),"+r"(h1),"+r"(h2),"+r"(h3),"+r"(h4):"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(pad):"cc");
+        d0=(u64)h0*r0+(u64)h1*s3+(u64)h2*s2+(u64)h3*s1;
+        d1=(u64)h0*r1+(u64)h1*r0+(u64)h2*s3+(u64)h3*s2+h4*s1;
+        d2=(u64)h0*r2+(u64)h1*r1+(u64)h2*r0+(u64)h3*s3+h4*s2;
+        d3=(u64)h0*r3+(u64)h1*r2+(u64)h2*r1+(u64)h3*r0+h4*s3;
+        h4=h4*r0;
+        d1+=(u32)(d0>>32); d2+=(u32)(d1>>32); d3+=(u32)(d2>>32); h4+=(u32)(d3>>32);
+        u32 g=(h4>>2)+(h4&~3u); h4&=3;
+        h0=d0;h1=d1;h2=d2;h3=d3;
+        asm("adds %0,%0,%5\n adcs %1,%1,#0\n adcs %2,%2,#0\n adcs %3,%3,#0\n adc %4,%4,#0":"+r"(h0),"+r"(h1),"+r"(h2),"+r"(h3),"+r"(h4):"r"(g):"cc");
+    }
+    c[8]=h0;c[9]=h1;c[10]=h2;c[11]=h3;c[12]=h4;
+}
+// continuacao do memcpy quando origem e destino tem alinhamentos diferentes (antes: byte a byte)
+#define CL(n,r,l) #n ": subs r2,r2,#32\n ldmia r1!,{r4-r11}\n mov r3,r12,lsr #" r "\n orr r3,r3,r4,lsl #" l "\n mov r4,r4,lsr #" r "\n orr r4,r4,r5,lsl #" l "\n mov r5,r5,lsr #" r "\n orr r5,r5,r6,lsl #" l "\n mov r6,r6,lsr #" r "\n orr r6,r6,r7,lsl #" l "\n mov r7,r7,lsr #" r "\n orr r7,r7,r8,lsl #" l "\n mov r8,r8,lsr #" r "\n orr r8,r8,r9,lsl #" l "\n mov r9,r9,lsr #" r "\n orr r9,r9,r10,lsl #" l "\n mov r10,r10,lsr #" r "\n orr r10,r10,r11,lsl #" l "\n mov r12,r11\n stmia r0!,{r3-r10}\n cmp r2,#32\n bge " #n "b\n"
+__attribute__((naked)) void cpyodd(void*d,const void*s,u32 n){ asm volatile(
+ "cmp r2,#40\n ldrlt pc,=0x209eafc\n b 5f\n"
+ ".global cpyhalf\ncpyhalf:\n cmp r2,#40\n ldrlt pc,=0x209eac8\n"
+ "5: tst r0,#1\n ldrneb r3,[r1],#1\n strneb r3,[r0],#1\n subne r2,r2,#1\n tst r0,#2\n beq 4f\n tst r1,#1\n ldreqh r3,[r1],#2\n streqh r3,[r0],#2\n ldrneb r3,[r1],#1\n strneb r3,[r0],#1\n ldrneb r3,[r1],#1\n strneb r3,[r0],#1\n sub r2,r2,#2\n"
+ "4: push {r4-r11,lr}\n and lr,r1,#3\n bic r1,r1,#3\n ldr r12,[r1],#4\n cmp lr,#2\n beq 2f\n bgt 3f\n"
+ CL(1,"8","24") "b 6f\n" CL(2,"16","16") "b 6f\n" CL(3,"24","8")
+ "6: sub r1,r1,#4\n add r1,r1,lr\n pop {r4-r11,lr}\n cmp r2,#0\n bxeq lr\n ldr pc,=0x209ea34\n .ltorg"); }
+u32 aeadupd(void*c,u32 n,const u8*in,u8*out){        // em pedacos: autenticacao e decifra aproveitam o mesmo dado no cache
+    for(;;){ u32 m=n>1024?1024:n,r=((u32(*)(void*,u32,const u8*,u8*))0x206edd8)(c,m,in,out); n-=m; if(r||!n) return r; in+=m; out+=m; }
+}
+// ---- RAM sempre cheia
+#define V32(a) (*(volatile u32*)(a))
+#define V8(a)  (*(volatile u8*)(a))
+#define TICKS  ((u32(*)(void))0x1ff28c4)            // 523655 Hz (so os 32 bits baixos)
+#define PUMP   ((int(*)(int))0x2076778)
+__attribute__((section(".data"))) u32 gfull=0,gtot=0,gt=0,gcost=7000;
+// quanto a RAM pode encher agora (-1 = nao baixar). RAM grande: enche ate 448 KB do fim e repoe a cada 64 KB;
+// parada no alto, baixa 1 registro a cada 10 s para o servidor nao derrubar a conexao (a folga e para isso)
+int gate(void){
+    const int cap=V32(0x20f0e00),cnt=V32(0x20f0df8); const u32 now=V32(0x20e3b20),tot=V32(0x20f0de8);
+    if(cap<2<<20){                                  // RAM pequena: regra antiga
+        const int t=V32(0x20f0df4); if(cnt>=t) V8(0x20f0ded)=1;
+        gfull=0; return V8(0x20f0ded)&&cnt>(int)V32(0x20f0df0)?-1:t; }
+    const int t=cap-(448<<10);
+    if(gfull&&cnt<=t-(64<<10)) gfull=0;
+    if(!gfull){ if(cnt<t) return t; gfull=1; gtot=tot; gt=now; return -1; }
+    if(now-gt<(cap-cnt>224<<10?600u:1200u)) return -1;
+    if(tot!=gtot){ gtot=tot; gt=now; return -1; }
+    return cnt<cap-1024?cap:-1;
+}
+__attribute__((naked)) void pumpgate(void){ asm volatile(   // no meio da funcao de baixar: r0=espera, r6=&count
+    "push {r0,r1}\n bl gate\n mov r4,r0\n pop {r0,r1}\n ldr r2,[r6]\n cmp r4,r2\n ldrle pc,=0x20768f8\n ldr r3,=0x20f0ded\n ldr pc,=0x20767c8\n .ltorg"); }
+static u32 lastrec(void){                           // a proxima leitura pode fechar (e decifrar) o registro?
+    const u8*s=(const u8*)0x20e42c0; const u32 l=*(const u32*)(s+0x8c); u32 n=16406;
+    if(l>=5){ const u8*h=*(const u8*const*)(s+0x70); n=5+(h[3]<<8|h[4]); }
+    return n<=l+10220;
+}
+#ifdef TRACE
+static void tr(u32 a,u32 b,u32 c){ u32*p=(u32*)0x2d00000; u32 i=p[0]&0xffff; u32*q=p+4+i*4; q[0]=TICKS(); q[1]=a; q[2]=b; q[3]=c; p[0]=i+1; }
+#define TR(a,b,c) tr(a,b,c)
+#else
+#define TR(a,b,c)
+#endif
+static u32 roomy2(u32 left){                                // sobra de tempo do quadro (us): da para baixar mais um pedaco?
+    if((int)left<2500) return 0;
+    if(lastrec()){                                  // quanto mais vazia a RAM, mais vale passar um pouco do tempo do quadro
+        int f=((int)V32(0x20f0e00)-(int)V32(0x20f0df8)-(480<<10))>>8,n=gcost+400;   // f: quantos 1/4 KB faltam
+        if(f>0) n-=f>5000?5000:f;                   // 1 ms por 250 KB que faltam, ate 5 ms
+        if((int)left<n) return 0; }
+    if(gate()<=(int)V32(0x20f0df8)) return 0;
+    return ((u32(*)(void))0x20779d0)();
+}
+u32 roomy(u32 left){ u32 r=roomy2(left); TR(r?2:1,left|*(volatile u32*)0x20e434c<<16,V32(0x20f0df8)); return r; }
+int pumpt(void){                                    // baixa e aprende quanto custa um registro inteiro
+    u32 t=TICKS(); int r=PUMP(8);
+    if(r>8192){ t=(TICKS()-t)*489>>8; if(t>12000) t=12000; gcost+=((int)(t-gcost))>>3; if((int)gcost<3500) gcost=3500; }
+    TR(3,r,gcost);
+    return r;
 }
